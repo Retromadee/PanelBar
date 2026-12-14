@@ -1,6 +1,6 @@
 cask "panelbar" do
-  version "1.0.0"
-  sha256 "68313b3b35ea9004df44b8ae8f87eafba3edb9a5324728eaadf8f34719fdd61c"
+  version "1.0.1"
+  sha256 "f873d938870d08a932bea061b7e1227da75f4b0a3af6abe0350847fd41ea5477"
 
   url "https://github.com/Retromadee/PanelBar/releases/download/v#{version}/PanelBar-#{version}.dmg"
   name "PanelBar"

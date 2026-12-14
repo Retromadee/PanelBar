@@ -985,6 +985,11 @@ final class Updater {
 
 // MARK: - App
 
+/// Takes the first click even when another app has the focus.
+final class PanelHost: NSHostingView<PanelView> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 final class Panel: NSPanel {
     override var canBecomeKey: Bool { true }
 }
@@ -994,7 +999,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let updater = Updater()
     private var item: NSStatusItem!
     private var panel: Panel!
-    private var host: NSHostingView<PanelView>!
+    private var host: PanelHost!
     private var monitors: [Any] = []
     private var sizeObserver: Any?
     private var picking = false
@@ -1013,7 +1018,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.action = #selector(clicked)
         item.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
 
-        host = NSHostingView(rootView: PanelView(store: store))
+        host = PanelHost(rootView: PanelView(store: store))
         panel = Panel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
         panel.contentView = host
         panel.isOpaque = false
@@ -1143,6 +1148,52 @@ func selfTest() -> Int32 {
     check("layout survives saving", decoded == s.tiles)
 
     check("version compare", Updater.isNewer("1.10.0", than: "1.9.2") && !Updater.isNewer("1.0.0", than: "1.0.0"))
+    // Real mouse events, sent to an off-screen copy of the panel.
+    let ds = Store(persist: false)
+    ds.editing = true
+    let dv = PanelHost(rootView: PanelView(store: ds)), size = dv.fittingSize
+    let dw = Panel(contentRect: NSRect(x: -5000, y: -5000, width: size.width, height: size.height),
+                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    dw.contentView = dv
+    dw.orderFrontRegardless()
+    func wait(_ t: Double) { RunLoop.main.run(until: Date().addingTimeInterval(t)) }
+    func mouse(_ type: NSEvent.EventType, _ p: CGPoint) {   // p is in grid coordinates
+        let e = NSEvent.mouseEvent(with: type, location: NSPoint(x: p.x + 14, y: dv.frame.height - 14 - p.y), modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: dw.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1)!
+        dw.sendEvent(e)
+        wait(0.02)
+    }
+    func drag(_ a: Kind, _ b: Kind) {
+        let f = Grid.place(ds.tiles).frames
+        func mid(_ k: Kind) -> CGPoint { let r = f[ds.tiles.first { $0.kind == k }!.id]!; return CGPoint(x: r.midX, y: r.midY) }
+        let p = mid(a), q = mid(b)
+        mouse(.leftMouseDown, p)
+        for i in 1...20 { let t = CGFloat(i) / 20; mouse(.leftMouseDragged, CGPoint(x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t)) }
+        mouse(.leftMouseUp, q)
+        wait(0.5)
+    }
+    wait(0.5)
+    func index(_ k: Kind) -> Int { ds.tiles.firstIndex { $0.kind == k }! }
+    drag(.wifi, .bluetooth)
+    check("dragging a tile moves it", index(.wifi) == 1 && index(.bluetooth) == 0)
+    drag(.lock, .darkMode)
+    check("dragging across rows moves it", index(.lock) < index(.brightness))
+    check("drag ends cleanly, nothing lost", ds.dragging == nil && ds.tiles.count == Store.defaultTiles.count)
+    drag(.volume, .wifi)
+    check("sliders can be dragged too", index(.volume) < index(.output))
+    ds.editing = false
+    wait(0.5)
+    let cup = Grid.place(ds.tiles).frames[ds.tiles.first { $0.kind == .keepAwake }!.id]!
+    for expected in [true, false] {
+        mouse(.leftMouseDown, CGPoint(x: cup.midX, y: cup.midY))
+        mouse(.leftMouseUp, CGPoint(x: cup.midX, y: cup.midY))
+        wait(0.6)
+        check("clicking a tile switches it \(expected ? "on" : "off")",
+              run("/usr/bin/pmset", ["-g", "assertions"]).output.contains("PanelBar Keep Awake") == expected)
+    }
+    dw.orderOut(nil)
+
     let awake = KeepAwake()
     awake.set(true)
     check("keep awake turns on", run("/usr/bin/pmset", ["-g", "assertions"]).output.contains("PanelBar Keep Awake"))
