@@ -1,5 +1,6 @@
 // PanelBar: a customizable control panel in the menu bar, for macOS Ventura, Sonoma and Sequoia.
-// Nothing polls or runs while the panel is closed.
+// https://github.com/Retromadee/PanelBar  (MIT License)
+// Controls are only read while the panel is open. The one background task is a daily update check.
 import Cocoa
 import AudioToolbox
 import Carbon.HIToolbox
@@ -7,6 +8,7 @@ import CoreAudio
 import CoreWLAN
 import IOKit.ps
 import IOKit.pwr_mgt
+import Security
 import ServiceManagement
 import SwiftUI
 
@@ -733,6 +735,254 @@ struct PanelView: View {
     }
 }
 
+// MARK: - Updates
+
+/// Checks GitHub for a newer release at launch and once a day, and installs it in place: downloads the
+/// DMG, checks the app inside is PanelBar at the expected version, swaps it in and reopens it.
+/// The only requests are for the public release page and DMG; nothing about the user is sent.
+final class Updater {
+    static let repo = "https://github.com/Retromadee/PanelBar"
+    static let bundleID = "io.github.retromadee.panelbar"
+
+    enum State: Equatable { case idle, available(String), downloading, installing }
+
+    /// Closes the panel, which would otherwise cover the alert.
+    static var beforeAlert: () -> Void = {}
+
+    private(set) var state = State.idle
+    private(set) var notes = ""
+    private var timer: Timer?
+    private let defaults = UserDefaults.standard
+
+    static var current: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+    }
+
+    func start() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.check(userInitiated: false) }
+        let t = Timer.scheduledTimer(withTimeInterval: 24 * 3600, repeats: true) { [weak self] _ in
+            self?.check(userInitiated: false)
+        }
+        t.tolerance = 3600
+        timer = t
+    }
+
+    /// One HEAD request: GitHub redirects …/releases/latest to …/releases/tag/vX.Y.Z.
+    /// (Not the GitHub API, which rate-limits shared networks.)
+    func check(userInitiated: Bool) {
+        guard state != .downloading, state != .installing else { return }
+        var req = URLRequest(url: URL(string: Self.repo + "/releases/latest")!, timeoutInterval: 20)
+        req.httpMethod = "HEAD"
+        req.setValue("PanelBar/\(Self.current)", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { _, resp, _ in
+            let http = resp as? HTTPURLResponse
+            let tag = http?.statusCode == 200 ? http?.url.flatMap(Self.tag(fromReleasePage:)) : nil
+            DispatchQueue.main.async { self.finishCheck(tag: tag, userInitiated: userInitiated) }
+        }.resume()
+    }
+
+    private func finishCheck(tag: String?, userInitiated: Bool) {
+        guard let tag else {
+            if userInitiated { Self.say("Couldn't check for updates", "PanelBar couldn't reach GitHub. Check your internet connection and try again.") }
+            return
+        }
+        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        guard Self.isNewer(version, than: Self.current) else {
+            state = .idle
+            if userInitiated { Self.say("You're up to date", "PanelBar \(Self.current) is the newest version.") }
+            return
+        }
+        let isNew = state != .available(version)
+        state = .available(version)
+        // Pop up once per new version (or whenever asked); after that it waits in the menu.
+        let skipped = defaults.string(forKey: "skippedVersion") == version
+        let shown = defaults.string(forKey: "offeredVersion") == version
+        guard userInitiated || (isNew && !skipped && !shown) else { return }
+        defaults.set(version, forKey: "offeredVersion")
+        fetchNotes(tag: tag) { self.offer() }
+    }
+
+    /// The release notes from GitHub's API, if it answers. The update works without them.
+    private func fetchNotes(tag: String, then done: @escaping () -> Void) {
+        let url = URL(string: "https://api.github.com/repos/Retromadee/PanelBar/releases/tags/\(tag)")!
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let body = Self.plain(json?["body"] as? String ?? "")
+            DispatchQueue.main.async {
+                self.notes = body.count > 1200 ? String(body.prefix(1200)) + "…" : body
+                done()
+            }
+        }.resume()
+    }
+
+    func offer() {
+        guard case .available(let version) = state else { return }
+        Self.beforeAlert()
+        if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
+        let alert = NSAlert()
+        alert.messageText = "PanelBar \(version) is available"
+        var text = "You have version \(Self.current)."
+        if !notes.isEmpty { text += "\n\n" + notes }
+        alert.informativeText = text
+        alert.addButton(withTitle: "Install and Relaunch")
+        alert.addButton(withTitle: "Later")
+        alert.addButton(withTitle: "Skip This Version")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: install(version)
+        case .alertThirdButtonReturn:
+            defaults.set(version, forKey: "skippedVersion")
+            state = .idle
+        default: break
+        }
+    }
+
+    // MARK: Installing
+
+    private func install(_ version: String) {
+        let dmg = URL(string: "\(Self.repo)/releases/download/v\(version)/PanelBar-\(version).dmg")!
+        let app = Bundle.main.bundleURL
+        // Can't replace an app run from the DMG or from a folder we can't write to: download it instead.
+        guard !app.path.hasPrefix("/Volumes/"),
+              FileManager.default.isWritableFile(atPath: app.deletingLastPathComponent().path) else {
+            NSWorkspace.shared.open(dmg)
+            return
+        }
+        state = .downloading
+        URLSession.shared.downloadTask(with: dmg) { file, resp, _ in
+            var staged: URL?
+            if let file, (resp as? HTTPURLResponse)?.statusCode == 200 {
+                let kept = FileManager.default.temporaryDirectory.appendingPathComponent("PanelBar-update.dmg")
+                try? FileManager.default.removeItem(at: kept)
+                if (try? FileManager.default.moveItem(at: file, to: kept)) != nil {
+                    DispatchQueue.main.async { self.state = .installing }
+                    staged = Self.stage(dmg: kept, version: version)
+                    try? FileManager.default.removeItem(at: kept)
+                }
+            }
+            DispatchQueue.main.async {
+                guard let staged else {
+                    self.state = .available(version)
+                    Self.say("The update couldn't be installed", "You can download PanelBar \(version) from GitHub instead.")
+                    NSWorkspace.shared.open(URL(string: "\(Self.repo)/releases/latest")!)
+                    return
+                }
+                self.relaunch(replacing: app, with: staged)
+            }
+        }.resume()
+    }
+
+    /// Mounts the DMG, checks the app inside is PanelBar at the expected version with a valid
+    /// signature, and copies it out next to the temp folder.
+    static func stage(dmg: URL, version: String) -> URL? {
+        let fm = FileManager.default
+        let mount = fm.temporaryDirectory.appendingPathComponent("panelbar-mount-\(UUID().uuidString)")
+        guard (try? fm.createDirectory(at: mount, withIntermediateDirectories: true)) != nil,
+              run("/usr/bin/hdiutil", ["attach", dmg.path, "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount.path])
+        else { return nil }
+        defer {
+            run("/usr/bin/hdiutil", ["detach", mount.path, "-force"])
+            try? fm.removeItem(at: mount)
+        }
+        let src = mount.appendingPathComponent("PanelBar.app")
+        guard let info = Bundle(url: src)?.infoDictionary,
+              info["CFBundleIdentifier"] as? String == bundleID,
+              info["CFBundleShortVersionString"] as? String == version,
+              sameSigner(src) else { return nil }
+        let staged = fm.temporaryDirectory.appendingPathComponent("PanelBar-\(version).app")
+        try? fm.removeItem(at: staged)
+        return run("/usr/bin/ditto", [src.path, staged.path]) ? staged : nil
+    }
+
+    /// A small script waits for this app to quit, swaps in the new one and opens it.
+    private func relaunch(replacing old: URL, with new: URL) {
+        let script = """
+        while kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do sleep 0.2; done
+        rm -rf "$1" && mv "$2" "$1" && xattr -dr com.apple.quarantine "$1" 2>/dev/null; open "$1"
+        """
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", script, "sh", old.path, new.path]
+        do { try p.run() } catch {
+            state = .idle
+            return
+        }
+        NSApp.terminate(nil)
+    }
+
+    // MARK: Helpers
+
+    /// The new app must have a valid signature and, when this one is signed with a certificate (not ad-hoc),
+    /// satisfy this app's own signing requirement: only builds signed with the same certificate are accepted,
+    /// and macOS keeps the Bluetooth permission.
+    static func sameSigner(_ app: URL) -> Bool {
+        var newCode: SecStaticCode?, me: SecCode?, meStatic: SecStaticCode?, req: SecRequirement?
+        guard SecStaticCodeCreateWithPath(app as CFURL, [], &newCode) == errSecSuccess, let newCode,
+              SecCodeCopySelf([], &me) == errSecSuccess, let me,
+              SecCodeCopyStaticCode(me, [], &meStatic) == errSecSuccess, let meStatic,
+              SecCodeCopyDesignatedRequirement(meStatic, [], &req) == errSecSuccess, let req else { return false }
+        var text: CFString?
+        SecRequirementCopyString(req, [], &text)
+        let adHoc = (text as String?)?.contains("cdhash") ?? true
+        let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
+        return SecStaticCodeCheckValidity(newCode, flags, adHoc ? nil : req) == errSecSuccess
+    }
+
+    /// "…/releases/tag/v1.4.0" → "v1.4.0".
+    static func tag(fromReleasePage url: URL) -> String? {
+        let parts = url.pathComponents
+        guard let i = parts.lastIndex(of: "tag"), i + 1 < parts.count else { return nil }
+        return parts[i + 1]
+    }
+
+    /// "1.10.0" is newer than "1.9.2".
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        let x = a.split(separator: ".").map { Int($0) ?? 0 }
+        let y = b.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(x.count, y.count) {
+            let l = i < x.count ? x[i] : 0, r = i < y.count ? y[i] : 0
+            if l != r { return l > r }
+        }
+        return false
+    }
+
+    /// Release notes are Markdown; an alert shows plain text. Drops the install line (the button does that).
+    static func plain(_ md: String) -> String {
+        md.components(separatedBy: "\n")
+            .filter { !$0.hasPrefix("**Install") }
+            .joined(separator: "\n")
+            .replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"(?m)^#+ +"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: "\n- ", with: "\n• ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    @discardableResult
+    static func run(_ exe: String, _ args: [String]) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return false }
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    }
+
+    static func say(_ title: String, _ text: String) {
+        Self.beforeAlert()
+        if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+}
+
 // MARK: - App
 
 final class Panel: NSPanel {
@@ -741,6 +991,7 @@ final class Panel: NSPanel {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let store = Store()
+    private let updater = Updater()
     private var item: NSStatusItem!
     private var panel: Panel!
     private var host: NSHostingView<PanelView>!
@@ -776,6 +1027,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         store.close = { [weak self] in self?.hide() }
         store.pickApp = { [weak self] in self?.pickApp() }
+        Updater.beforeAlert = { [weak self] in self?.hide() }
+        updater.start()
         if CommandLine.arguments.contains("--open") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.show() } }
     }
 
@@ -795,6 +1048,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         m.addItem(ClosureItem("Open at Login", checked: login.status == .enabled) {
             do { try login.status == .enabled ? login.unregister() : login.register() } catch { NSSound.beep() }
         })
+        m.addItem(.separator())
+        switch updater.state {
+        case .available(let v):
+            let up = ClosureItem("Update Available: \(v)…") { [weak self] in self?.updater.offer() }
+            up.attributedTitle = NSAttributedString(string: up.title, attributes: [.font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)])
+            m.addItem(up)
+        case .downloading, .installing:
+            m.addItem(NSMenuItem(title: "Updating…", action: nil, keyEquivalent: ""))
+        case .idle:
+            m.addItem(ClosureItem("Check for Updates…") { [weak self] in self?.updater.check(userInitiated: true) })
+        }
         m.addItem(.separator())
         m.addItem(ClosureItem("Quit PanelBar") { NSApp.terminate(nil) })
         item.menu = m
@@ -878,6 +1142,7 @@ func selfTest() -> Int32 {
     let decoded = try? JSONDecoder().decode([Tile].self, from: JSONEncoder().encode(s.tiles))
     check("layout survives saving", decoded == s.tiles)
 
+    check("version compare", Updater.isNewer("1.10.0", than: "1.9.2") && !Updater.isNewer("1.0.0", than: "1.0.0"))
     let awake = KeepAwake()
     awake.set(true)
     check("keep awake turns on", run("/usr/bin/pmset", ["-g", "assertions"]).output.contains("PanelBar Keep Awake"))
